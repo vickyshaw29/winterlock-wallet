@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  signer:
+    name: Rust signer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: signer
+      - run: cargo build --release && cargo test --release
+        working-directory: signer
+      # The backend and pipeline tests sign with this binary.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signer-bin
+          path: signer/target/release/signer
+
+  account:
+    name: Account (Yul + Foundry)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: Build the account
+        working-directory: account
+        run: |
+          forge build
+          export SOLC="$(find "$HOME" -type f -name solc-0.8.38 | head -n 1)"
+          scripts/build.sh
+      - run: forge test
+        working-directory: account
+      # The fake chain's tests read the compiled account and factory.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: account-build
+          path: |
+            account/build
+            account/out
+
+  typescript:
+    name: TypeScript (${{ matrix.package }})
+    needs: [signer, account]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [pipeline, backend, demo, fakechain, bundler, web]
+    env:
+      # Tests run offline: point every network call at a closed port.
+      WL_NODE_URL: http://127.0.0.1:1
+      WL_GATEWAY_URL: http://127.0.0.1:1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/download-artifact@v4
+        with:
+          name: signer-bin
+          path: signer/target/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: account-build
+          path: account
+      - run: chmod +x signer/target/release/signer
+      # Packages import each other's sources, so install all of them.
+      - name: Install
+        run: for d in pipeline backend demo fakechain bundler web; do (cd "$d" && bun install --frozen-lockfile); done
+      - name: Typecheck
+        working-directory: ${{ matrix.package }}
+        run: if [ "${{ matrix.package }}" = web ]; then bun run typecheck; else bunx tsc --noEmit -p .; fi
+      # A hosted runner builds the full h10 tree in about 10 s, past bun's 5 s default.
+      - run: bun test --timeout 60000
+        working-directory: ${{ matrix.package }}
